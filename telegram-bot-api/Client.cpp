@@ -34,6 +34,7 @@
 #include "td/utils/utf8.h"
 
 #include <cstdlib>
+#include <memory>
 #include <utility>
 
 namespace telegram_bot_api {
@@ -8114,6 +8115,29 @@ class Client::TdOnGetReplyMessageCallback final : public TdQueryCallback {
   int64 chat_id_;
 };
 
+class Client::TdOnGetRepliedMessageCallback final : public TdQueryCallback {
+ public:
+  TdOnGetRepliedMessageCallback(Client *client, int64 chat_id, td::Promise<td::Unit> promise)
+      : client_(client), chat_id_(chat_id), promise_(std::move(promise)) {
+  }
+
+  void on_result(object_ptr<td_api::Object> result) final {
+    if (result->get_id() == td_api::message::ID) {
+      auto message = move_object_as<td_api::message>(result);
+      if (message->chat_id_ == chat_id_) {
+        client_->add_message(std::move(message));
+      }
+    }
+    // a failed lookup leaves the reply out, exactly as before
+    promise_.set_value(td::Unit());
+  }
+
+ private:
+  Client *client_;
+  int64 chat_id_;
+  td::Promise<td::Unit> promise_;
+};
+
 class Client::TdOnGetEditedMessageCallback final : public TdQueryCallback {
  public:
   explicit TdOnGetEditedMessageCallback(Client *client) : client_(client) {
@@ -9307,6 +9331,53 @@ void Client::get_sticker_set_names(td::vector<int64> sticker_set_ids, td::Promis
                  td::make_unique<TdOnGetStickerSetNameCallback>(this, sticker_set_id, mpas.get_promise()));
   }
   lock.set_value(td::Unit());
+}
+
+void Client::load_replied_messages(int64 chat_id, const td::vector<int64> &message_ids,
+                                   td::Promise<td::Unit> &&promise) {
+  // Messages unloaded by TDLib are also erased from messages_, so a reply to an older message is often unknown.
+  // Fetch such replies before building the answer, the same way new messages do it via getRepliedMessage.
+  td::FlatHashSet<int64> requested_reply_ids;
+  td::vector<int64> reply_message_ids;
+  for (auto message_id : message_ids) {
+    const auto *message_info = get_message(chat_id, message_id, true);
+    if (message_info == nullptr || !message_info->business_connection_id.empty() ||
+        message_info->guest_query_id != 0) {
+      continue;
+    }
+    auto reply_to_message_id = get_same_chat_reply_to_message_id(message_info, true);
+    if (reply_to_message_id > 0 && get_message(chat_id, reply_to_message_id, true) == nullptr &&
+        requested_reply_ids.insert(reply_to_message_id).second) {
+      reply_message_ids.push_back(message_id);
+    }
+  }
+  if (reply_message_ids.empty()) {
+    // fast pass
+    return promise.set_value(td::Unit());
+  }
+
+  // whichever comes first, all replies or the timeout, answers; the answer itself runs on this actor
+  auto shared_promise = std::make_shared<td::Promise<td::Unit>>(std::move(promise));
+  auto finish = [actor_id = actor_id(this), shared_promise] {
+    td::send_lambda(actor_id, [shared_promise] {
+      if (*shared_promise) {
+        shared_promise->set_value(td::Unit());
+      }
+    });
+  };
+
+  td::MultiPromiseActorSafe mpas("GetRepliedMessagesMultiPromiseActor");
+  mpas.add_promise(td::PromiseCreator::lambda([finish](td::Unit) { finish(); }));
+  mpas.set_ignore_errors(true);
+
+  auto lock = mpas.get_promise();
+  for (auto message_id : reply_message_ids) {
+    send_request(make_object<td_api::getRepliedMessage>(chat_id, message_id),
+                 td::make_unique<TdOnGetRepliedMessageCallback>(this, chat_id, mpas.get_promise()));
+  }
+  lock.set_value(td::Unit());
+
+  td::create_actor<td::SleepActor>("GetRepliedMessagesSleepActor", 3.0, std::move(finish)).release();
 }
 
 void Client::on_get_sticker_set_name(int64 set_id, const td::string &name) {
@@ -14467,13 +14538,25 @@ td::Status Client::process_get_messages_query(PromisedQueryPtr &query) {
   check_messages(
       chat_id, std::move(message_ids), true, AccessRights::Read, "message to get", std::move(query),
       [this](int64 chat_id, td::vector<int64> message_ids, PromisedQueryPtr query) {
-        td::vector<td::string> messages;
-        for (auto message_id : message_ids) {
-          const MessageInfo *message_info = get_message(chat_id, message_id, true);
-          CHECK(message_info != nullptr);
-          messages.push_back(td::json_encode<td::string>(JsonMessage(message_info, true, "get messages", this)));
-        }
-        answer_query(JsonMessages(messages), std::move(query));
+        load_replied_messages(
+            chat_id, message_ids,
+            td::PromiseCreator::lambda([this, chat_id, message_ids,
+                                        query = std::move(query)](td::Result<td::Unit> result) mutable {
+              if (result.is_error()) {
+                // the promise was lost, so the client is closing; never touch it from another actor
+                return;
+              }
+              td::vector<td::string> messages;
+              for (auto message_id : message_ids) {
+                // the message can be unloaded by TDLib while its reply is being fetched
+                const MessageInfo *message_info = get_message(chat_id, message_id, true);
+                if (message_info != nullptr) {
+                  messages.push_back(
+                      td::json_encode<td::string>(JsonMessage(message_info, true, "get messages", this)));
+                }
+              }
+              answer_query(JsonMessages(messages), std::move(query));
+            }));
       });
   return td::Status::OK();
 }
