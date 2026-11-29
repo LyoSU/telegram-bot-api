@@ -314,6 +314,7 @@ class Client final : public WebhookActor::Callback {
   class TdOnGetStoryCallback;
   class TdOnOkQueryCallback;
   class TdOnGetReplyMessageCallback;
+  class TdOnGetRepliedMessageCallback;
   class TdOnGetEditedMessageCallback;
   class TdOnGetCallbackQueryMessageCallback;
   class TdOnGetForumTopicInfoCallback;
@@ -364,6 +365,8 @@ class Client final : public WebhookActor::Callback {
   void on_get_callback_query_message(object_ptr<td_api::message> message, int64 user_id, int state);
 
   void get_sticker_set_names(td::vector<int64> sticker_set_ids, td::Promise<td::Unit> &&promise);
+
+  void load_replied_messages(int64 chat_id, const td::vector<int64> &message_ids, td::Promise<td::Unit> &&promise);
 
   void on_get_sticker_set_name(int64 set_id, const td::string &name);
 

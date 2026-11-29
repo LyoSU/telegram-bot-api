@@ -32,7 +32,9 @@ Fetch up to 50 messages of a chat by their identifiers.
 
 Returns an *Array of Message*. Messages that cannot be found are silently
 omitted, so the result may be shorter than the request. `reply_to_message` is
-included when the replied-to message is known to the server.
+included for same-chat replies; a replied-to message the server no longer has
+in memory is fetched first (waiting up to 3 s). It is left out when that message
+is deleted or inaccessible, or the fetch does not finish in time.
 
 ```bash
 curl -s "http://localhost:8081/bot$TOKEN/getMessages" \
